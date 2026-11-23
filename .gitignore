@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.coverage
+htmlcov/
+# 執行時產生的資料（可以用 setup_demo.py 重建）
+data/index/
+data/app.db
+.pytest_tmp/
+data/eval_index*/
+
+# API key
+.env
+
+# 個人面試筆記（不公開）
+notes/
