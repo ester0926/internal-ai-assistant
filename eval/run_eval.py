@@ -2,6 +2,8 @@
 
     python eval/run_eval.py retrieval            # 約 1 分鐘：5 種檢索設定的 Hit@K、MRR、型號混淆率
     python eval/run_eval.py retrieval --rerank   # 加上 reranker（需要 pip install fastembed）
+    python eval/run_eval.py chunking             # 約 3～5 分鐘：切塊比較（overlap 0／1／2 句、語意切塊），每種都重建索引
+    python eval/run_eval.py chunking --sweep     # 另外跑敏感度：語意切塊門檻 50／75／90 百分位、100 字上限下的 overlap 0／1／2
     python eval/run_eval.py agent                # 約 20～30 分鐘：baseline vs full（43 題 × 2 種設定）
     python eval/run_eval.py agent baseline no_agentic full
     python eval/run_eval.py all --fake           # 不需要 Ollama 的煙霧測試（假模型，只檢查流程）
@@ -151,6 +153,121 @@ def run_retrieval(embedder, use_rerank):
         dm = paired_bootstrap(per["A"]["mrr"], per[code]["mrr"])
         lines.append(f"- {code} vs A：Hit@3 差 {d3[0]:+.0%}（{d3[1]:+.0%}～{d3[2]:+.0%}）；"
                      f"MRR 差 {dm[0]:+.3f}（{dm[1]:+.3f}～{dm[2]:+.3f}）")
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ 切塊比較
+# 只改切塊方式，其他固定在現行版本：bge-m3＋BM25（RRF）、型號過濾、reranker 關閉、small-to-big
+CHUNK_CONFIGS = [
+    ("O0", "句子切塊，overlap 0 句", dict(size=config.CHUNK_SIZE, overlap=0)),
+    ("O1", "句子切塊，overlap 1 句（現行）", dict(size=config.CHUNK_SIZE, overlap=1)),
+    ("O2", "句子切塊，overlap 2 句", dict(size=config.CHUNK_SIZE, overlap=2)),
+    ("SEM", f"語意切塊（門檻：第 {config.SEMANTIC_BREAKPOINT_PCT} 百分位）",
+     dict(size=config.CHUNK_SIZE, method="semantic", breakpoint_pct=config.SEMANTIC_BREAKPOINT_PCT)),
+]
+SWEEP_PCTS = (50, 75, 90)
+BASELINE_CODE = "O1"
+SMALL = 100     # 敏感度：小塊上限改成 100 字，讓更多小節被切開，看 overlap 在「切得碎」時有沒有作用
+
+
+def chunk_metrics(kb, qs):
+    """兩種看法：
+    1. 現行（small-to-big）：以小節為單位排名，算 Hit@1／Hit@3／MRR@10、型號混淆。
+    2. 不用 small-to-big：只把前 3 個「小塊」本身送進模型時，標準答案的重點有幾成在這 3 塊裡。
+       overlap 的好處（一句話不會和上下文分開）主要會反映在這裡，因為 small-to-big 本來就會補回整節。"""
+    m = {"hit1": [], "hit3": [], "mrr": [], "confuse": [], "chunk_cov": [], "ids": [], "secs": []}
+    for q in qs:
+        t0 = time.perf_counter()
+        hits = kb.search(q["q"], q["role"], k=10, parent=True)
+        m["secs"].append(time.perf_counter() - t0)          # 只計現行做法的那一次檢索
+        ids = [h.section_id for h in hits]
+        rank = next((i for i, s in enumerate(ids, 1) if s in q["gold"]), None)
+        m["hit1"].append(int(rank == 1))
+        m["hit3"].append(int(bool(rank) and rank <= 3))
+        m["mrr"].append(1 / rank if rank else 0.0)
+        m["ids"].append(q["id"])
+        if q["type"] == "entity":
+            asked = kb.query_products(q["q"])
+            m["confuse"].append(int(any(h.chunk.products and not (asked & set(h.chunk.products)) for h in hits[:3])))
+        if q.get("keys"):
+            small = kb.search(q["q"], q["role"], k=3, parent=False)
+            m["chunk_cov"].append(key_recall("\n".join(h.text for h in small), q["keys"])[0])
+        else:
+            m["chunk_cov"].append(None)
+    return m
+
+
+def run_chunking(embedder, sweep=False):
+    import shutil
+    qs = [q for q in QUESTIONS if q["gold"]]
+    configs = list(CHUNK_CONFIGS)
+    if sweep:
+        configs += [(f"SEM{p}", f"語意切塊（門檻：第 {p} 百分位，敏感度用）",
+                     dict(size=config.CHUNK_SIZE, method="semantic", breakpoint_pct=p)) for p in SWEEP_PCTS]
+        configs += [(f"O{o}s", f"{SMALL} 字上限，overlap {o} 句（敏感度用）", dict(size=SMALL, overlap=o))
+                    for o in (0, 1, 2)]
+    rows, per = [], {}
+    for code, label, kw in configs:
+        idx = INDEX / f"chunk_{code}"
+        shutil.rmtree(idx, ignore_errors=True)               # 每次從頭建，建索引時間才有可比性
+        if not rows:
+            embedder.embed(["暖機"])                         # 先把 embedding 模型載入，第一組的建索引時間才不會包含載入
+        t0 = time.perf_counter()
+        kb = KnowledgeBase.build(embedder, index_dir=idx, **kw)
+        build_s = time.perf_counter() - t0
+        sizes = [len(c.text) for c in kb.chunks]
+        info = getattr(kb, "build_info", {}) or {}
+        embeds = len(kb.chunks) + info.get("unit_embeds", 0)
+        m = chunk_metrics(kb, qs)
+        search_s = statistics.median(m["secs"])
+        per[code] = m
+        per_sec = {}
+        for c in kb.chunks:
+            per_sec[c.section_id] = per_sec.get(c.section_id, 0) + 1
+        info["split_sections"] = sum(n > 1 for n in per_sec.values())
+        info["sections"] = len(per_sec)
+        info["affected_q"] = sum(any(per_sec.get(g, 0) > 1 for g in q["gold"]) for q in qs)
+        rows.append((code, label, kb, sizes, build_s, embeds, search_s, info, m))
+
+    lines = ["# 切塊比較", "",
+             f"題數：{len(qs)}（有標準小節的題目）。只改切塊方式，其他固定在現行版本：bge-m3＋BM25（RRF）、"
+             "型號過濾、reranker 關閉、small-to-big。括號是 bootstrap 95% 信賴區間。", "",
+             "## 1. 現行做法（small-to-big：小塊排名、回傳整節）", "",
+             "| 設定 | Hit@1 | Hit@3 | MRR@10 | 型號題混淆率 |", "|---|---|---|---|---|"]
+    for code, label, kb, sizes, build_s, embeds, search_s, info, m in rows:
+        lines.append(f"| {code} {label} | {mean(m['hit1']):.0%} | {fmt_ci(*bootstrap_ci(m['hit3']))} | "
+                     f"{fmt_ci(*bootstrap_ci(m['mrr']), pct=False)} | {pct(m['confuse'])} |")
+    lines += ["", "## 2. 不用 small-to-big：只送前 3 個小塊時，重點有幾成在裡面", "",
+              "| 設定 | 重點涵蓋率（前 3 小塊） | 全部重點都在 |", "|---|---|---|"]
+    for code, label, *_, m in rows:
+        cov = [c for c in m["chunk_cov"] if c is not None]
+        lines.append(f"| {code} {label} | {fmt_ci(*bootstrap_ci(cov))} | {pct([int(c == 1.0) for c in cov])} |")
+    lines += ["", "## 3. 成本", "",
+              "| 設定 | 小塊數 | 被切成多塊的小節 | 標準小節被切開的題數 | 平均／最長字數 | embedding 次數 | 建索引秒數 | 每題檢索秒數（中位數） |",
+              "|---|---|---|---|---|---|---|---|"]
+    for code, label, kb, sizes, build_s, embeds, search_s, info, m in rows:
+        extra = f"（門檻 {info['threshold']}）" if info.get("threshold") is not None else ""
+        lines.append(f"| {code} {label}{extra} | {len(kb.chunks)} | {info['split_sections']}／{info['sections']} | "
+                     f"{info['affected_q']}／{len(qs)} | "
+                     f"{mean(sizes):.0f}／{max(sizes)} | {embeds} | "
+                     f"{build_s:.1f} | {search_s:.2f} |")
+    lines += ["", f"## 4. 配對比較（和 {BASELINE_CODE} 現行比；100 字那組和 O1s 比；差距的 95% 信賴區間不含 0 才算有差）", ""]
+    for code, *_ in rows:
+        if code in (BASELINE_CODE, "O1s"):
+            continue
+        ref = "O1s" if code.endswith("s") else BASELINE_CODE      # 100 字那組和自己的 overlap 1 比
+        base = per[ref]
+        m = per[code]
+        dm = paired_bootstrap(base["mrr"], m["mrr"])
+        pairs = [(a, b) for a, b in zip(base["chunk_cov"], m["chunk_cov"]) if a is not None and b is not None]
+        dc = paired_bootstrap([a for a, _ in pairs], [b for _, b in pairs])
+        moved = [qid for qid, a, b in zip(base["ids"], base["mrr"], m["mrr"]) if abs(a - b) > 1e-9]
+        lines.append(f"- {code} vs {ref}：MRR 差 {dm[0]:+.3f}（{dm[1]:+.3f}～{dm[2]:+.3f}）；"
+                     f"前 3 小塊重點涵蓋率差 {dc[0]:+.0%}（{dc[1]:+.0%}～{dc[2]:+.0%}）；"
+                     f"排名有變的題目：{'、'.join(moved) if moved else '無'}")
+    if sweep:
+        lines += ["", f"語意切塊的門檻是事先固定的第 {config.SEMANTIC_BREAKPOINT_PCT} 百分位；SEM50／75／90 只用來看結論"
+                  "對門檻敏不敏感，不拿來挑設定（避免對這 30 題調參數）。"]
     return "\n".join(lines)
 
 
@@ -325,6 +442,10 @@ if __name__ == "__main__":
     if what in ("retrieval", "all"):
         md = run_retrieval(models, use_rerank) + f"\n\n（{stamp}，{model_note}）\n"
         (OUT / "summary_retrieval.md").write_text(md, encoding="utf-8")
+        print(md)
+    if what == "chunking":
+        md = run_chunking(models, sweep="--sweep" in sys.argv) + f"\n\n（{stamp}，{model_note}）\n"
+        (OUT / "summary_chunking.md").write_text(md, encoding="utf-8")
         print(md)
     if what in ("agent", "all"):
         md = run_agent(models, names, use_rerank) + f"\n\n（{stamp}，{model_note}）\n"

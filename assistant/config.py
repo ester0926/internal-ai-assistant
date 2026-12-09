@@ -39,6 +39,7 @@ GEMINI_MIN_INTERVAL = float(os.getenv("GEMINI_MIN_INTERVAL", "0"))  # 兩次請�
 
 CHUNK_SIZE = 200          # 檢索用的小塊最多幾個字：文件先依「## 小節」切，再依句子邊界切
 CHUNK_OVERLAP = 1         # 相鄰小塊重疊幾個句子（避免一句話被切斷後失去上下文）
+SEMANTIC_BREAKPOINT_PCT = 95  # 語意切塊（只用於比較）：相鄰句子距離超過全語料第 95 百分位才斷開
 TOP_K = 4                 # 送進 LLM 的小節數
 CANDIDATES = 20           # 混合檢索先取幾個候選，再交給 reranker（若有開）
 RERANK_MODEL = os.getenv("RERANK_MODEL", "BAAI/bge-reranker-base")
