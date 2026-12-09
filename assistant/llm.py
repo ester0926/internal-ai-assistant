@@ -14,6 +14,16 @@ class OllamaClient:
     def __init__(self, url=config.OLLAMA_URL, embed_model=config.EMBED_MODEL,
                  chat_model=config.CHAT_MODEL, timeout=300):
         self.url, self.embed_model, self.chat_model, self.timeout = url.rstrip("/"), embed_model, chat_model, timeout
+        self.query_prefix = config.EMBED_QUERY_PREFIX.get(embed_model.split(":")[0], "")
+
+    def running(self):
+        """目前載入中的模型（/api/ps）：用來記錄 embedding 模型實際佔用的顯示記憶體。"""
+        req = urllib.request.Request(self.url + "/api/ps")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                return json.loads(r.read().decode("utf-8")).get("models", [])
+        except urllib.error.URLError as e:
+            raise OllamaError(f"連不到 Ollama（{self.url}）：{e}") from e
 
     def _post(self, path, payload):
         req = urllib.request.Request(self.url + path, data=json.dumps(payload).encode("utf-8"),

@@ -3,6 +3,8 @@
     python eval/run_eval.py retrieval            # 約 1 分鐘：5 種檢索設定的 Hit@K、MRR、型號混淆率
     python eval/run_eval.py retrieval --rerank   # 加上 reranker（需要 pip install fastembed）
     python eval/run_eval.py chunking             # 約 3～5 分鐘：切塊比較（overlap 0／1／2 句、語意切塊），每種都重建索引
+    python eval/run_eval.py components           # 約 5～10 分鐘：embedding 模型（bge-m3 vs 其他）與融合方式（RRF k、加權）
+    python eval/run_eval.py components --models=bge-m3,qwen3-embedding:0.6b   # 指定要比的 embedding 模型
     python eval/run_eval.py chunking --sweep     # 另外跑敏感度：語意切塊門檻 50／75／90 百分位、100 字上限下的 overlap 0／1／2
     python eval/run_eval.py agent                # 約 20～30 分鐘：baseline vs full（43 題 × 2 種設定）
     python eval/run_eval.py agent baseline no_agentic full
@@ -271,6 +273,162 @@ def run_chunking(embedder, sweep=False):
     return "\n".join(lines)
 
 
+# ------------------------------------------------------------------ 元件替換：embedding 模型、融合方式
+EMBED_MODELS = ["bge-m3", "qwen3-embedding:0.6b", "snowflake-arctic-embed2"]
+FUSION_CONFIGS = [   # embedding 固定 bge-m3、切塊固定現行；只改融合方式
+    ("V", "純向量", dict(mode="vector")),
+    ("B", "純 BM25", dict(mode="bm25")),
+    ("R10", "RRF k=10", dict(fusion="rrf", rrf_k=10)),
+    ("R60", "RRF k=60（現行）", dict(fusion="rrf", rrf_k=60)),
+    ("R100", "RRF k=100", dict(fusion="rrf", rrf_k=100)),
+    ("W3", "加權 0.3 向量＋0.7 BM25", dict(fusion="weighted", alpha=0.3)),
+    ("W5", "加權 0.5＋0.5", dict(fusion="weighted", alpha=0.5)),
+    ("W7", "加權 0.7 向量＋0.3 BM25", dict(fusion="weighted", alpha=0.7)),
+]
+GROUPS = [("全部", lambda q: True), ("型號題", lambda q: q["type"] == "entity"),
+          ("英文題", lambda q: q["type"] == "english"), ("其他", lambda q: q["type"] not in ("entity", "english"))]
+
+
+class CachedEmbedder:
+    """同一段文字只算一次 embedding（融合方式的比較共用同一批查詢向量），並記錄第一次計算的時間。"""
+
+    def __init__(self, inner):
+        self.inner, self.cache, self.first_secs = inner, {}, {}
+        self.embed_model = getattr(inner, "embed_model", "")
+        self.query_prefix = getattr(inner, "query_prefix", "")
+
+    def embed(self, texts):
+        missing = [t for t in dict.fromkeys(texts) if t not in self.cache]
+        if missing:
+            t0 = time.perf_counter()
+            for t, v in zip(missing, self.inner.embed(missing)):
+                self.cache[t] = v
+            if len(missing) == 1:
+                self.first_secs[missing[0]] = time.perf_counter() - t0
+        return [self.cache[t] for t in texts]
+
+
+def ranked_metrics(kb, qs, **kw):
+    m = {"hit1": [], "hit3": [], "mrr": [], "confuse": [], "type": []}
+    for q in qs:
+        hits = kb.search(q["q"], q["role"], k=10, parent=True, **kw)
+        ids = [h.section_id for h in hits]
+        rank = next((i for i, s in enumerate(ids, 1) if s in q["gold"]), None)
+        m["hit1"].append(int(rank == 1)); m["hit3"].append(int(bool(rank) and rank <= 3))
+        m["mrr"].append(1 / rank if rank else 0.0); m["type"].append(q)
+        if q["type"] == "entity":
+            asked = kb.query_products(q["q"])
+            m["confuse"].append(int(any(h.chunk.products and not (asked & set(h.chunk.products)) for h in hits[:3])))
+    return m
+
+
+def group_cells(m):
+    cells = []
+    for name, f in GROUPS:
+        idx = [i for i, q in enumerate(m["type"]) if f(q)]
+        h1 = [m["hit1"][i] for i in idx]
+        rr = [m["mrr"][i] for i in idx]
+        cells.append(f"{mean(h1):.0%}／{mean(rr):.2f}（{len(idx)}）")
+    return cells
+
+
+def vram_of(client, model):
+    try:
+        for r in client.running():
+            if r.get("name", "").split(":")[0] == model.split(":")[0] and (":" not in model or r.get("name") == model
+                                                                         or r.get("name", "").startswith(model)):
+                return r.get("size_vram") or r.get("size")
+    except Exception:  # noqa: BLE001 - 假模型或舊版 Ollama：沒有就不填
+        return None
+    return None
+
+
+def run_components(models, embed_names, fake=False):
+    import shutil
+    qs = [q for q in QUESTIONS if q["gold"]]
+    lines = ["# 元件替換：embedding 模型與融合方式", "",
+             f"題數：{len(qs)}（有標準小節的題目）。每次只改一個元件，其他固定在現行版本：句子切塊＋overlap 1 句、"
+             "型號過濾、reranker 關閉、small-to-big。格子內是「Hit@1／MRR（題數）」。", ""]
+
+    # ---------- A. embedding 模型
+    lines += ["## A. embedding 模型（融合固定 RRF k=60）", "",
+              "| 模型 | Hit@1 | Hit@3 | MRR@10 | 型號題 | 英文題 | 其他 | 型號混淆 | 維度 | 顯示記憶體 | 建索引秒數 | 每題查詢 embedding 秒數 |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    per, notes = {}, []
+    for name in embed_names:
+        if fake:
+            inner = FakeModels()
+        else:
+            from assistant.llm import OllamaClient, OllamaError
+            inner = OllamaClient(embed_model=name)
+            try:
+                inner.embed(["暖機"])                              # 也順便確認模型已經 pull
+            except OllamaError as e:
+                notes.append(f"- {name}：無法使用（{e}）。請先執行 `ollama pull {name}`。")
+                continue
+        emb = CachedEmbedder(inner)
+        idx = INDEX / f"emb_{re.sub(r'[^A-Za-z0-9._-]', '_', name)}"
+        shutil.rmtree(idx, ignore_errors=True)
+        t0 = time.perf_counter()
+        kb = KnowledgeBase.build(emb, index_dir=idx, **CHUNKINGS["sentence"])
+        build_s = time.perf_counter() - t0
+        for q in qs:                                               # 先單獨算查詢向量，才量得到每題的 embedding 時間
+            emb.embed([emb.query_prefix + q["q"]])
+        q_secs = [emb.first_secs.get(emb.query_prefix + q["q"], 0.0) for q in qs]
+        m = ranked_metrics(kb, qs)
+        per[name] = m
+        vram = None if fake else vram_of(inner, name)
+        vram_s = f"{vram / 1024 ** 3:.2f} GB" if vram else "—"
+        g = group_cells(m)
+        lines.append(f"| {name} | {mean(m['hit1']):.0%} | {mean(m['hit3']):.0%} | "
+                     f"{fmt_ci(*bootstrap_ci(m['mrr']), pct=False)} | {g[1]} | {g[2]} | {g[3]} | {pct(m['confuse'])} | "
+                     f"{kb.vectors.shape[1]} | {vram_s} | {build_s:.1f} | {statistics.median(q_secs):.2f} |")
+        if emb.query_prefix:                                       # 用法敏感度：不加官方建議的查詢前綴
+            emb.query_prefix = ""
+            kb.embedder = emb
+            m2 = ranked_metrics(kb, qs)
+            g2 = group_cells(m2)
+            per[f"{name}（不加前綴）"] = m2
+            lines.append(f"| {name}（不加查詢前綴，敏感度用） | {mean(m2['hit1']):.0%} | {mean(m2['hit3']):.0%} | "
+                         f"{fmt_ci(*bootstrap_ci(m2['mrr']), pct=False)} | {g2[1]} | {g2[2]} | {g2[3]} | "
+                         f"{pct(m2['confuse'])} | | | | |")
+    lines += notes
+    base = embed_names[0]
+    if base in per:
+        lines += ["", f"和 {base} 的配對比較（MRR 差，95% 信賴區間不含 0 才算有差）：", ""]
+        for name, m in per.items():
+            if name == base:
+                continue
+            d = paired_bootstrap(per[base]["mrr"], m["mrr"])
+            moved = [q["id"] for q, a, b in zip(m["type"], per[base]["mrr"], m["mrr"]) if abs(a - b) > 1e-9]
+            lines.append(f"- {name}：{d[0]:+.3f}（{d[1]:+.3f}～{d[2]:+.3f}）；排名有變的題目：{'、'.join(moved) or '無'}")
+
+    # ---------- B. 融合方式（embedding 固定 bge-m3；另跑型號過濾關閉，看 BM25／向量的權重對型號題的影響）
+    emb = CachedEmbedder(models)
+    kb = KnowledgeBase.load_or_build(emb, index_dir=INDEX / "sentence", **CHUNKINGS["sentence"])
+    lines += ["", f"## B. 融合方式（embedding 固定 {getattr(models, 'embed_model', '')}）", "",
+              "| 設定 | Hit@1 | Hit@3 | MRR@10 | 型號題 | 英文題 | 其他 | 型號混淆 | 型號過濾關閉時：型號題 Hit@1／MRR | 型號過濾關閉時：混淆 |",
+              "|---|---|---|---|---|---|---|---|---|---|"]
+    fper = {}
+    for code, label, kw in FUSION_CONFIGS:
+        m = ranked_metrics(kb, qs, **kw)
+        off = ranked_metrics(kb, qs, entity=False, **kw)
+        fper[code] = m
+        g, goff = group_cells(m), group_cells(off)
+        lines.append(f"| {code} {label} | {mean(m['hit1']):.0%} | {mean(m['hit3']):.0%} | "
+                     f"{fmt_ci(*bootstrap_ci(m['mrr']), pct=False)} | {g[1]} | {g[2]} | {g[3]} | {pct(m['confuse'])} | "
+                     f"{goff[1]} | {pct(off['confuse'])} |")
+    lines += ["", "和 R60（現行）的配對比較（MRR 差）：", ""]
+    for code, label, _ in FUSION_CONFIGS:
+        if code == "R60":
+            continue
+        d = paired_bootstrap(fper["R60"]["mrr"], fper[code]["mrr"])
+        moved = [q["id"] for q, a, b in zip(fper[code]["type"], fper["R60"]["mrr"], fper[code]["mrr"]) if abs(a - b) > 1e-9]
+        lines.append(f"- {code} {label}：{d[0]:+.3f}（{d[1]:+.3f}～{d[2]:+.3f}）；排名有變的題目：{'、'.join(moved) or '無'}")
+    lines += ["", "RRF 的 k 與加權的比例都是事先列好的格點，不拿這 30 題挑最佳值；除非差距的信賴區間不含 0，否則維持現行設定。"]
+    return "\n".join(lines)
+
+
 # ------------------------------------------------------------------ 端到端 Agent
 def evaluate_one(agent, db, q, kb):
     user = db.one("SELECT username, display_name, role FROM users WHERE username = ?", (USERS[q["role"]],))
@@ -442,6 +600,12 @@ if __name__ == "__main__":
     if what in ("retrieval", "all"):
         md = run_retrieval(models, use_rerank) + f"\n\n（{stamp}，{model_note}）\n"
         (OUT / "summary_retrieval.md").write_text(md, encoding="utf-8")
+        print(md)
+    if what == "components":
+        arg = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--models=")), None)
+        names = arg.split(",") if arg else (["fake"] if fake else EMBED_MODELS)
+        md = run_components(models, names, fake=fake) + f"\n\n（{stamp}，{model_note}）\n"
+        (OUT / "summary_components.md").write_text(md, encoding="utf-8")
         print(md)
     if what == "chunking":
         md = run_chunking(models, sweep="--sweep" in sys.argv) + f"\n\n（{stamp}，{model_note}）\n"

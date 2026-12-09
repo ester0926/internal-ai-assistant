@@ -385,8 +385,11 @@ class KnowledgeBase:
         return self._reranker
 
     def rank(self, query: str, role: str, mode="hybrid", entity=True, rerank=False,
-             candidates=config.CANDIDATES):
-        """回傳排序後的 chunk id（只含 role 看得到的）。"""
+             candidates=config.CANDIDATES, fusion="rrf", rrf_k=config.RRF_K, alpha=0.5):
+        """回傳排序後的 chunk id（只含 role 看得到的）。
+
+        fusion="rrf"：依名次合併（k=rrf_k）。fusion="weighted"：兩邊分數各自在候選範圍內做 min-max
+        正規化，再以 alpha×向量＋(1−alpha)×BM25 加總（alpha 越大越偏向語意）。"""
         if role not in config.ROLES:
             raise PermissionError(f"未知的角色：{role}")
         pool = [c.id for c in self.chunks if can_view(role, c.access)]
@@ -397,18 +400,31 @@ class KnowledgeBase:
                 pool = narrowed or pool
         if not pool or not query.strip():
             return []
-        rankings = []
+        if mode not in ("vector", "bm25", "hybrid"):
+            raise ValueError(f"未知的檢索方式：{mode}")
+        if fusion not in ("rrf", "weighted"):
+            raise ValueError(f"未知的融合方式：{fusion}")
+        rankings, sims, bm = [], None, None
         if mode in ("vector", "hybrid"):
-            qv = np.asarray(self.embedder.embed([query])[0], dtype=np.float32)
+            prefix = getattr(self.embedder, "query_prefix", "")
+            qv = np.asarray(self.embedder.embed([prefix + query])[0], dtype=np.float32)
             qv /= max(float(np.linalg.norm(qv)), 1e-12)
             sims = self.vectors[pool] @ qv
             rankings.append([pool[i] for i in np.argsort(-sims)])
         if mode in ("bm25", "hybrid"):
             bm = BM25([tokenize(self.chunks[i].embed_text()) for i in pool]).scores(tokenize(query))
             rankings.append([pool[i] for i in sorted(range(len(pool)), key=lambda i: -bm[i]) if bm[i] > 0])
-        if not rankings:
-            raise ValueError(f"未知的檢索方式：{mode}")
-        order = rrf(rankings) if len(rankings) > 1 else rankings[0]
+        if len(rankings) == 1:
+            order = rankings[0]
+        elif fusion == "rrf":
+            order = rrf(rankings, k=rrf_k)
+        else:
+            def minmax(x):
+                x = np.asarray(x, dtype=np.float64)
+                span = x.max() - x.min()
+                return (x - x.min()) / span if span > 0 else np.zeros_like(x)
+            combined = alpha * minmax(sims) + (1 - alpha) * minmax(bm)
+            order = [pool[i] for i in np.argsort(-combined, kind="stable")]
         if rerank and order:
             head = order[:candidates]
             scores = self.reranker.score(query, [self.chunks[i].embed_text() for i in head])
@@ -416,10 +432,10 @@ class KnowledgeBase:
         return order
 
     def search(self, query: str, role: str, k: int = config.TOP_K, mode="hybrid", entity=True,
-               rerank=False, parent=True, sanitize=True):
+               rerank=False, parent=True, sanitize=True, **fusion):
         """回傳 [Hit]。parent=True 時同一小節只出現一次，送進 LLM 的是整個小節。"""
         out, seen = [], set()
-        for i in self.rank(query, role, mode, entity, rerank):
+        for i in self.rank(query, role, mode, entity, rerank, **fusion):
             c = self.chunks[i]
             if parent:
                 if c.section_id in seen:

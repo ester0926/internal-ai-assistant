@@ -28,6 +28,12 @@ DB_PATH = Path(os.getenv("ASSISTANT_DB_PATH", ROOT / "data" / "app.db"))
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "bge-m3")
+# 查詢端的前綴：依各模型官方建議的用法（文件端都不加）。bge-m3 不需要前綴。
+EMBED_QUERY_PREFIX = {
+    "qwen3-embedding": "Instruct: Given a question, retrieve passages that answer the question\nQuery: ",
+    "snowflake-arctic-embed2": "query: ",
+}
+RRF_K = 60                # RRF 的 k：越大，前幾名和後面名次的分數差距越小
 CHAT_MODEL = os.getenv("CHAT_MODEL", "qwen2.5:3b")
 
 # 生成模型的來源：ollama（地端，預設）或 gemini（雲端，只換生成模型，embedding 仍用本地 bge-m3）
